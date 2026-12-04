@@ -2,4 +2,5 @@
 # its presets (Solus does after some updates, with a final "disable *").
 enable turboctl.service
 enable turboctl-shutdown.service
+enable turboctl-sleep.service
 enable turboctl-watch.service

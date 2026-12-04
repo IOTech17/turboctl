@@ -4,7 +4,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: turboctl\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-17 22:29+0000\n"
+"POT-Creation-Date: 2026-12-04 12:29+0000\n"
 "Language: fr\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
@@ -79,7 +79,7 @@ msgstr "Puissance en pointe (PL2)"
 msgid "PL1 averaged over"
 msgstr "PL1 moyennée sur"
 
-#: turboctl-gui:113 turboctl-gui:116
+#: turboctl-gui:113 turboctl-gui:122
 msgid "Throttle at"
 msgstr "Bridage thermique"
 
@@ -88,10 +88,34 @@ msgid "Max frequency"
 msgstr "Fréquence max"
 
 #: turboctl-gui:115
+msgid "Max frequency, P-cores"
+msgstr "Fréquence max, cœurs P"
+
+#: turboctl-gui:116
+msgid "Max frequency, E-cores"
+msgstr "Fréquence max, cœurs E"
+
+#: turboctl-gui:117
+msgid "Max frequency, LP-E cores"
+msgstr "Fréquence max, cœurs LP-E"
+
+#: turboctl-gui:118
+msgid "Active P-cores"
+msgstr "Cœurs P actifs"
+
+#: turboctl-gui:119
+msgid "Active E-cores"
+msgstr "Cœurs E actifs"
+
+#: turboctl-gui:120
+msgid "Active LP-E cores"
+msgstr "Cœurs LP-E actifs"
+
+#: turboctl-gui:121
 msgid "Sustained power"
 msgstr "Puissance soutenue"
 
-#: turboctl-gui:119
+#: turboctl-gui:125
 msgid ""
 "Power and temperature limits are not supported on this CPU: turbo and "
 "frequency only."
@@ -99,7 +123,7 @@ msgstr ""
 "Limites de puissance et de température non prises en charge sur ce CPU : "
 "turbo et fréquence seulement."
 
-#: turboctl-gui:121
+#: turboctl-gui:127
 msgid ""
 "Power and temperature limits are unavailable: run “sudo turboctl status” for "
 "the reason."
@@ -107,108 +131,108 @@ msgstr ""
 "Limites de puissance et de température indisponibles : lancez « sudo "
 "turboctl status » pour en connaître la raison."
 
-#: turboctl-gui:370 turboctl-gui:393 turboctl-gui:431
+#: turboctl-gui:376 turboctl-gui:399 turboctl-gui:439
 msgid "Turbo Boost"
 msgstr "Turbo Boost"
 
-#: turboctl-gui:373 turboctl-gui:395
+#: turboctl-gui:379 turboctl-gui:401
 msgid "Connecting…"
 msgstr "Connexion…"
 
-#: turboctl-gui:375 turboctl-gui:396
+#: turboctl-gui:381 turboctl-gui:402
 msgid "Open Turbo Boost"
 msgstr "Ouvrir Turbo Boost"
 
-#: turboctl-gui:382 turboctl-gui:399
+#: turboctl-gui:388 turboctl-gui:405
 msgid "Quit"
 msgstr "Quitter"
 
-#: turboctl-gui:465 turboctl-gui:508
+#: turboctl-gui:473 turboctl-gui:516
 msgid "System default"
 msgstr "Langue du système"
 
-#: turboctl-gui:472
+#: turboctl-gui:480
 msgid "Language"
 msgstr "Langue"
 
-#: turboctl-gui:481
+#: turboctl-gui:489
 msgid "Check for updates"
 msgstr "Rechercher les mises à jour"
 
-#: turboctl-gui:517 turboctl-gui:705
+#: turboctl-gui:525 turboctl-gui:718
 msgid "Changes not applied"
 msgstr "Modifications non appliquées"
 
-#: turboctl-gui:521
+#: turboctl-gui:529
 msgid "Temperature"
 msgstr "Température"
 
-#: turboctl-gui:522
+#: turboctl-gui:530
 msgid "Power"
 msgstr "Puissance"
 
-#: turboctl-gui:523
+#: turboctl-gui:531
 msgid "Frequency"
 msgstr "Fréquence"
 
-#: turboctl-gui:556
+#: turboctl-gui:564
 msgid "Turbo"
 msgstr "Turbo"
 
-#: turboctl-gui:569
+#: turboctl-gui:577
 msgid "1 active core"
 msgstr "1 cœur actif"
 
-#: turboctl-gui:569
+#: turboctl-gui:577
 #, python-brace-format
 msgid "{} active cores"
 msgstr "{} cœurs actifs"
 
-#: turboctl-gui:590 turboctl-gui:602
+#: turboctl-gui:603 turboctl-gui:615
 msgid "Apply"
 msgstr "Appliquer"
 
-#: turboctl-gui:592
+#: turboctl-gui:605
 msgid "Undervolt"
 msgstr "Sous-voltage"
 
-#: turboctl-gui:785
+#: turboctl-gui:816
 msgid ""
 "This CPU generation is untested: check the readings before relying on it."
 msgstr ""
 "Génération de CPU non testée : vérifiez les mesures avant de vous y fier."
 
-#: turboctl-gui:789
+#: turboctl-gui:820
 #, python-brace-format
 msgid "Updated to turboctl {}."
 msgstr "Mis à jour vers turboctl {}."
 
-#: turboctl-gui:797
+#: turboctl-gui:828
 msgid "Cores: "
 msgstr "Cœurs : "
 
-#: turboctl-gui:798
+#: turboctl-gui:829
 msgid "none"
 msgstr "aucune"
 
-#: turboctl-gui:799
+#: turboctl-gui:830
 msgid "Active limit: "
 msgstr "Limite active : "
 
-#: turboctl-gui:803
+#: turboctl-gui:834
 #, python-brace-format
 msgid "Unclean shutdown with {} mV: undervolt reset to 0 mV for safety."
 msgstr "Arrêt anormal avec {} mV : sous-voltage remis à 0 mV par sécurité."
 
-#: turboctl-gui:807
+#: turboctl-gui:838
 msgid "Active profile: "
 msgstr "Profil actif : "
 
-#: turboctl-gui:811
+#: turboctl-gui:842
 msgid "The control service stopped."
 msgstr "Le service de contrôle s'est arrêté."
 
-#: turboctl-gui:813
+#: turboctl-gui:844
 msgid ""
 "Authorization refused or CPU not supported. Run “sudo turboctl status” for "
 "details."

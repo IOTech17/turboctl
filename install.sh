@@ -53,6 +53,7 @@ put turboctl "$SBINDIR/turboctl" 755
 put turboctl-gui "$BINDIR/turboctl-gui" 755
 put data/turboctl.service "$UNITDIR/turboctl.service" 644
 put data/turboctl-shutdown.service "$UNITDIR/turboctl-shutdown.service" 644
+put data/turboctl-sleep.service "$UNITDIR/turboctl-sleep.service" 644
 put data/turboctl-watch.service "$UNITDIR/turboctl-watch.service" 644
 put data/turboctl-update.service "$UNITDIR/turboctl-update.service" 644
 put data/turboctl-update.timer "$UNITDIR/turboctl-update.timer" 644
@@ -89,6 +90,7 @@ else
 fi
 systemctl enable turboctl.service
 systemctl enable --now turboctl-shutdown.service
+systemctl enable turboctl-sleep.service
 systemctl enable turboctl-watch.service
 systemctl restart turboctl-watch.service
 

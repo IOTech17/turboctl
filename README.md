@@ -17,6 +17,9 @@ it can also undervolt the CPU, with a guard against unstable values.
 On an i7-5700HQ laptop, the `cool` profile keeps an 8-thread AVX load at 85 °C
 (stock: 95-100 °C) while single-threaded bursts still reach 3.5 GHz. On a Ryzen 7 H 255,
 it keeps a 16-thread compile at 69 °C (stock: 90 °C) at 3.4 GHz, with 4.9 GHz bursts.
+On a Core Ultra X7 358H laptop shipped with a 65 W PL1 and a 95 W PL2, a 16-thread load
+reached 98 °C within 17 s; with `cool` (35 W, 45 W for 8 s) it stays at 83 °C, with the
+P-cores at 3.4 GHz.
 
 ## Supported hardware
 
@@ -29,11 +32,20 @@ Linux with systemd, and:
 | AMD Ryzen 7040/8040 and 200 series (Phoenix, Hawk Point) | max frequency, sustained power, throttle temperature | tested (Ryzen 7 H 255) |
 | AMD Ryzen 6000 and 7035 (Rembrandt) | same | expected to work, **untested** |
 | Other AMD Ryzen (amd-pstate or acpi-cpufreq) | turbo and max frequency only | expected to work, **untested** |
-| Intel Ice Lake and later | | not supported |
+| Intel Panther Lake (Core Ultra series 3) | PL1, PL2 and PL1 window, max frequency and active cores per core type | tested (Core Ultra X7 358H) |
+| Intel Alder Lake, Raptor Lake, Meteor Lake, Arrow Lake, Lunar Lake | same, plus throttle temperature if unlocked | expected to work, **untested** |
+| Intel Ice Lake, Tiger Lake | | not supported |
 
 turboctl refuses to run on other CPUs. Each feature is used only if the CPU allows it:
 turbo ratios and throttle temperature can be locked by the CPU (shown as `locked`), and
 undervolting is locked by firmware or microcode on many CPUs since 2020 (Plundervolt).
+On hybrid Intel CPUs (P- and E-cores), the firmware sets the turbo ratios: on the tested
+Core Ultra, the ratio, throttle temperature and undervolt registers ignore every write,
+so turboctl offers a frequency cap instead and no undervolt. In the custom profile, each
+core type (P, E and LP-E) has its own frequency cap and number of active cores; CPU 0, a
+P-core, cannot be switched off. Idle cores already use almost no power: switching cores
+off mostly leaves more of the power limit to the cores still on. Every core goes back
+online before sleep (`turboctl-sleep.service`), and the profile is applied again on resume.
 AMD CPUs cannot be undervolted with turboctl. The AMD power and temperature limits need
 the kernel parameter `iomem=relaxed` (see [Troubleshooting](#troubleshooting)).
 If you try an untested generation, please open an issue with the output of
@@ -194,6 +206,13 @@ use the value for a few days (idle, video, sleep and resume) and watch
 | PL1, PL2 and PL1 window | MMIO mirror at MCHBAR + `0x59A0` (MSR `0x610` is often locked); MSR `0x610` if the mirror is unavailable |
 | Undervolt | MSR `0x150`, planes 0 (cores) and 2 (cache) |
 | Turbo on/off | `intel_pstate/no_turbo` or `cpufreq/boost`, and bit 38 of MSR `0x1A0` |
+
+On hybrid Intel CPUs, the power limits are written the same way; the max frequency is
+`scaling_max_freq` of each core, as on AMD, and a core is switched off and on with
+`/sys/devices/system/cpu/cpuN/online`. A sched_ext scheduler restarts for about a second
+after each switch. The energy profile of the desktop
+(power-profiles-daemon) is left alone: on the tested Core Ultra, *Balanced* keeps one core
+at 4.3 GHz and *Performance* lets it reach 4.8 GHz, without changing the power limits.
 
 On AMD:
 

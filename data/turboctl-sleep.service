@@ -1,0 +1,11 @@
+[Unit]
+Description=Bring every CPU core back online before sleep (turboctl)
+# Cores switched off by the custom profile: turboctl.service switches them off again on resume.
+Before=sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=@SBINDIR@/turboctl cores-online
+
+[Install]
+WantedBy=sleep.target

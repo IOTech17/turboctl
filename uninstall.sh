@@ -35,7 +35,8 @@ fi
 
 if [ "$files_only" = 0 ]; then
     systemctl disable --now turboctl-watch.service turboctl-update.timer 2>/dev/null || true
-    systemctl disable turboctl.service turboctl-shutdown.service 2>/dev/null || true
+    systemctl disable turboctl.service turboctl-shutdown.service turboctl-sleep.service 2>/dev/null || true
+    "$SBINDIR/turboctl" cores-online 2>/dev/null || true
     # Stopping the shutdown unit removes the undervolt marker, as at a clean shutdown.
     systemctl stop turboctl-shutdown.service 2>/dev/null || true
     # The voltage offset outlives a reboot: remove it now, but keep the saved value.
@@ -49,6 +50,7 @@ rm -f "$DESTDIR$SBINDIR/turboctl" \
       "$DESTDIR$BINDIR/turboctl-gui" \
       "$DESTDIR$UNITDIR/turboctl.service" \
       "$DESTDIR$UNITDIR/turboctl-shutdown.service" \
+      "$DESTDIR$UNITDIR/turboctl-sleep.service" \
       "$DESTDIR$UNITDIR/turboctl-watch.service" \
       "$DESTDIR$UNITDIR/turboctl-update.service" \
       "$DESTDIR$UNITDIR/turboctl-update.timer" \

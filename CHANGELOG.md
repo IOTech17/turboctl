@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0
+
+- Intel hybrid CPUs, Alder Lake to Panther Lake (tested on a Core Ultra X7 358H): PL1,
+  PL2, PL1 window and max frequency, plus the throttle temperature where the firmware
+  leaves it unlocked. Their turbo ratios and undervolt are left to the firmware. `cool`
+  is 55 % of the factory PL1, PL2 10 W above it for 8 s: the tested laptop ships with
+  65 W / 95 W and reached 98 °C within 17 s; with `cool` it stays at 83 °C
+- Hybrid Intel, custom profile: a max frequency and a number of active cores for each core
+  type (P, E and LP-E). Cores are switched off from the last one of each type; CPU 0, a
+  P-core, always stays on. The other profiles keep every core on at its full frequency.
+  Before sleep, a new turboctl-sleep.service brings every core back online (a sleep with
+  cores off froze the tested laptop); the profile is applied again on resume
+- Intel: a throttle temperature locked by the firmware (bit 31 of MSR 0x1A2) is shown as
+  locked instead of failing to apply
+
 ## 1.3.2
 
 - The check after each boot never ran since 1.1.1: the interval setting cleared it.

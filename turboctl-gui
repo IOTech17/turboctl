@@ -112,6 +112,12 @@ FIELDS = {
     "tau": (N_("PL1 averaged over"), lambda v: f"{v:g} s", 1),
     "tcc": (N_("Throttle at"), lambda v: f"{v:.0f} °C", 1),
     "max_freq": (N_("Max frequency"), ghz, 100),
+    "max_freq_p": (N_("Max frequency, P-cores"), ghz, 100),
+    "max_freq_e": (N_("Max frequency, E-cores"), ghz, 100),
+    "max_freq_lpe": (N_("Max frequency, LP-E cores"), ghz, 100),
+    "cores_p": (N_("Active P-cores"), lambda v: f"{v:.0f}", 1),
+    "cores_e": (N_("Active E-cores"), lambda v: f"{v:.0f}", 1),
+    "cores_lpe": (N_("Active LP-E cores"), lambda v: f"{v:.0f}", 1),
     "power": (N_("Sustained power"), lambda v: f"{v:.0f} W", 1),
     "temp": (N_("Throttle at"), lambda v: f"{v:.0f} °C", 1),
 }

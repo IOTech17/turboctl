@@ -241,6 +241,169 @@ class AmdProfiles(unittest.TestCase):
                 self.assertFalse(turboctl.valid_profile(profile, RYZEN_H255, AMD_FACTORY))
 
 
+# A Core Ultra X7 358H laptop as detect_hybrid() reports it: ratios and TCC locked, OEM PL1 of 65 W.
+ULTRA_358H = {
+    "name": "Intel(R) Core(TM) Ultra X7 358H",
+    "model": 0xCC,
+    "generation": "Panther Lake",
+    "tested": True,
+    "hybrid": True,
+    "cores": 16,
+    "max_freq": 4800,
+    "core_types": [
+        {"type": "p", "cpus": [0, 1, 2, 3], "max_freq": 4800},
+        {"type": "e", "cpus": [4, 5, 6, 7, 8, 9, 10, 11], "max_freq": 3500},
+        {"type": "lpe", "cpus": [12, 13, 14, 15], "max_freq": 3300},
+    ],
+    "min_freq": 1500,
+    "tjmax": 100,
+    "base_ratio": 37,
+    "ratio_writable": False,
+    "tcc_writable": False,
+    "power_unit": 8,
+    "time_unit": 1 / 1024,
+}
+HYBRID_FACTORY = {"pl1": 65.0, "pl2": 95.0, "tau": 28.0, "max_freq": 4800, "tcc": 100}
+ALL_CORES = {
+    "max_freq_p": 4800, "max_freq_e": 3500, "max_freq_lpe": 3300, "cores_p": 4, "cores_e": 8, "cores_lpe": 4,
+}
+
+
+class HybridProfiles(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(turboctl, "CUSTOM_FILE", "/nonexistent/custom.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_fields_without_locked_settings(self):
+        self.assertEqual(turboctl.fields(ULTRA_358H), [
+            "max_freq_p", "max_freq_e", "max_freq_lpe", "cores_p", "cores_e", "cores_lpe", "pl1", "pl2", "tau",
+        ])
+        self.assertEqual(turboctl.bounds(ULTRA_358H, HYBRID_FACTORY), {
+            "max_freq_p": [1500, 4800], "max_freq_e": [1500, 3500], "max_freq_lpe": [1500, 3300],
+            "cores_p": [1, 4], "cores_e": [0, 8], "cores_lpe": [0, 4],  # CPU 0 cannot go offline
+            "pl1": [20, 65], "pl2": [20, 95.0], "tau": [1, 28.0],
+        })
+
+    def test_profiles(self):
+        profiles = turboctl.build_profiles(ULTRA_358H, HYBRID_FACTORY)
+        # Measured on that laptop: 83 C under a sustained all-core load, 98 C in 17 s at the factory limits.
+        self.assertEqual(profiles["cool"], dict(ALL_CORES, pl1=35, pl2=45, tau=8, turbo=True))
+        self.assertEqual(profiles["stock"], dict(ALL_CORES, pl1=65, pl2=95.0, tau=28.0, turbo=True))
+        self.assertFalse(profiles["off"]["turbo"])
+        for name, profile in profiles.items():
+            with self.subTest(name):
+                self.assertTrue(turboctl.valid_profile(profile, ULTRA_358H, HYBRID_FACTORY))
+
+    def test_unlocked_tcc_is_offered(self):
+        cpu = dict(ULTRA_358H, tcc_writable=True)
+        self.assertEqual(turboctl.fields(cpu)[-1], "tcc")
+        profiles = turboctl.build_profiles(cpu, HYBRID_FACTORY)
+        self.assertEqual(profiles["cool"]["tcc"], 85)
+        self.assertTrue(turboctl.valid_profile(profiles["cool"], cpu, HYBRID_FACTORY))
+
+    def test_invalid_profiles(self):
+        good = dict(ALL_CORES, max_freq_e=2500, cores_e=0, cores_lpe=2, pl1=35, pl2=45, tau=8, turbo=True)
+        self.assertTrue(turboctl.valid_profile(good, ULTRA_358H, HYBRID_FACTORY))
+        for bad in (
+            dict(good, max_freq_p=3050),
+            dict(good, max_freq_e=3600),  # above the E-core maximum
+            dict(good, cores_p=0),
+            dict(good, cores_lpe=5),
+            dict(good, cores_e=2.0),
+            dict(good, max_freq=3000),  # one cap for all cores, before per-type caps
+            dict(good, pl1=70),
+            dict(good, pl2=30),  # below PL1
+            dict(good, tau=60),
+            dict(good, tcc=85),  # locked on this CPU
+            dict(good, ratios=[48, 47, 45, 45]),
+        ):
+            with self.subTest(bad):
+                self.assertFalse(turboctl.valid_profile(bad, ULTRA_358H, HYBRID_FACTORY))
+
+class CoreTypes(unittest.TestCase):
+    """Core types and core switching, on a fake sysfs laid out like the Core Ultra X7 358H."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.sys = os.path.join(self.root, "sys")
+        for c in range(16):
+            cpu = os.path.join(self.sys, f"cpu{c}")
+            os.makedirs(os.path.join(cpu, "cpufreq"))
+            if c < 12:  # the LP-E cores are outside the L3
+                os.makedirs(os.path.join(cpu, "cache", "index3"))
+            if c:
+                self.write(f"cpu{c}/online", "1")
+            hardware = 4800000 if c == 0 else 4700000 if c < 4 else 3500000 if c < 12 else 3300000
+            self.write(f"cpu{c}/cpufreq/cpuinfo_max_freq", str(hardware))
+            self.write(f"cpu{c}/cpufreq/scaling_max_freq", str(hardware))
+        self.write("online", "0-15")
+        self.write("present", "0-15")
+        self.write("cpu_core", "0-3")
+        self.write("cpu_atom", "4-15")
+        real_read, real_write = turboctl.read_text, turboctl.write_text
+
+        def path(name):
+            name = name.replace("/sys/devices/system/cpu/", self.sys + "/")
+            return name.replace("/sys/devices/cpu_core/cpus", self.sys + "/cpu_core").replace(
+                "/sys/devices/cpu_atom/cpus", self.sys + "/cpu_atom")
+
+        def write_text(name, text):
+            if name.endswith("/online"):  # the kernel updates the online list
+                c = int(name.rsplit("/cpu", 1)[1].split("/")[0])
+                online = set(turboctl.cpu_list(self.read("online")))
+                online = online | {c} if text == "1" else online - {c}
+                self.write("online", ",".join(map(str, sorted(online))))
+            real_write(path(name), text)
+
+        patches = [
+            mock.patch.object(turboctl, "read_text", lambda name: real_read(path(name))),
+            mock.patch.object(turboctl, "write_text", write_text),
+            mock.patch.object(turboctl, "CORE_TYPES_FILE", os.path.join(self.root, "core-types.json")),
+            mock.patch.object(turboctl, "get_turbo", lambda: True),
+            mock.patch.object(turboctl.os.path, "exists", lambda name, real=os.path.exists: real(path(name))),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def write(self, name, text):
+        with open(os.path.join(self.sys, name), "w") as f:
+            f.write(text)
+
+    def read(self, name):
+        with open(os.path.join(self.sys, name)) as f:
+            return f.read().strip()
+
+    def test_types_are_detected_and_kept_while_cores_are_offline(self):
+        self.assertEqual(turboctl.core_types(4800), ULTRA_358H["core_types"])
+        self.write("online", "0-11")  # the record keeps the LP-E cores, now invisible
+        self.write("cpu_atom", "4-11")
+        self.assertEqual(turboctl.core_types(4800), ULTRA_358H["core_types"])
+
+    def test_set_cores_switches_the_last_cores_of_each_type(self):
+        profile = dict(ALL_CORES, max_freq_e=2500, cores_p=3, cores_e=6, cores_lpe=0)
+        turboctl.set_cores(ULTRA_358H, profile)
+        self.assertEqual(self.read("online"), "0,1,2,4,5,6,7,8,9")
+        self.assertEqual(self.read("cpu4/cpufreq/scaling_max_freq"), "2500000")
+        self.assertEqual(self.read("cpu1/cpufreq/scaling_max_freq"), "4700000")  # capped to its hardware
+        values = turboctl.core_values(ULTRA_358H)
+        self.assertEqual(values, dict(profile, max_freq_p=4800, max_freq_lpe=None))
+        turboctl.set_cores(ULTRA_358H, ALL_CORES)
+        self.assertEqual(self.read("online"), "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15")
+        self.assertEqual(self.read("cpu4/cpufreq/scaling_max_freq"), "3500000")
+
+    def test_without_turbo_the_cap_stops_at_the_base_frequency(self):
+        # A core brought online while turbo is off keeps its turbo maximum in cpuinfo_max_freq,
+        # while the kernel holds it at the base frequency.
+        self.write("cpu3/cpufreq/base_frequency", "3700000")
+        self.write("cpu3/cpufreq/scaling_max_freq", "3700000")
+        with mock.patch.object(turboctl, "get_turbo", lambda: False):
+            turboctl.write_max_freq(4800, ["/sys/devices/system/cpu/cpu3/cpufreq"])
+        self.assertEqual(self.read("cpu3/cpufreq/scaling_max_freq"), "3700000")
+
+
 class Undervolt(unittest.TestCase):
     def test_offset_encoding(self):
         self.assertEqual(turboctl.offset_units(0), 0)

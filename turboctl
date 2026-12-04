@@ -14,10 +14,12 @@ Usage:
   turboctl update                 install the latest signed release, if newer (install.sh installs)
   turboctl update-interval [WHEN] check at boot and every 12h, daily, weekly, monthly, or never (default: as saved)
   turboctl clean-shutdown         run at shutdown by turboctl-shutdown.service
+  turboctl cores-online           bring every core online; run before sleep by turboctl-sleep.service
   turboctl --version
 
 Supported: Intel Core 4th to 10th generation (Haswell to Comet Lake), up to 8 cores;
-AMD Ryzen with the amd-pstate or acpi-cpufreq driver, plus power and temperature
+Intel Core 12th generation and later, hybrid (Alder Lake to Panther Lake): power limits
+and max frequency; AMD Ryzen with the amd-pstate or acpi-cpufreq driver, plus power and temperature
 limits on Ryzen 6000/7035 (Rembrandt), 7040/8040 (Phoenix, Hawk Point) and 200 series.
 """
 import errno
@@ -39,7 +41,7 @@ import time
 import urllib.error
 import urllib.request
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"
 
 STATE_DIR = "/var/lib/turboctl"
 PROFILE_FILE = STATE_DIR + "/profile"
@@ -68,6 +70,8 @@ UPDATE_PRESET = "/etc/systemd/system-preset/80-turboctl-update.preset"
 UPDATE_HOLD_DIR = "/etc/turboctl/update-hold.d"
 # Factory limits, captured before turboctl's first write of each boot.
 FACTORY_FILE = "/run/turboctl/factory.json"
+# Hybrid Intel core types, recorded while every core is online: an offline core no longer shows its type.
+CORE_TYPES_FILE = "/run/turboctl/core-types.json"
 # Power and temperature limits written to the SMU this boot, kept by "watch".
 APPLIED_FILE = "/run/turboctl/applied.json"
 APPLY_LOCK = "/run/turboctl/apply.lock"
@@ -92,7 +96,24 @@ SUPPORTED_MODELS = {
     0xA5: "Comet Lake",
     0xA6: "Comet Lake",
 }
-TESTED_MODELS = {0x47}
+# Hybrid Core (P- and E-cores), 12th generation and later: the firmware sets the turbo
+# ratios and usually locks undervolting, so turboctl sets the power limits, a frequency
+# cap and, if unlocked, the throttle temperature.
+HYBRID_MODELS = {
+    0x97: "Alder Lake",
+    0x9A: "Alder Lake",
+    0xB7: "Raptor Lake",
+    0xBA: "Raptor Lake",
+    0xBF: "Raptor Lake",
+    0xAA: "Meteor Lake",
+    0xAC: "Meteor Lake",
+    0xB5: "Arrow Lake",
+    0xC5: "Arrow Lake",
+    0xC6: "Arrow Lake",
+    0xBD: "Lunar Lake",
+    0xCC: "Panther Lake",
+}
+TESTED_MODELS = {0x47, 0xCC}
 MAX_CORES = 8  # MSR 0x1AD holds one byte per active-core count, up to 8
 
 MSR_PLATFORM_INFO = 0xCE
@@ -126,7 +147,8 @@ AMD_SMU_MODELS = {
 }
 AMD_TESTED_MODELS = {(0x19, 0x75)}
 CPUFREQ = "/sys/devices/system/cpu/cpufreq"
-AMD_MIN_FREQ = 1500  # MHz, lowest frequency cap offered
+MIN_FREQ = 1500  # MHz, lowest frequency cap offered (AMD and hybrid Intel)
+CORE_TYPE_NAMES = {"p": "P", "e": "E", "lpe": "LP-E"}
 SMN_INDEX, SMN_DATA = 0xB8, 0xBC  # in the PCI config space of the root complex (MCHBAR_PCI_CONFIG)
 SMU_MP1 = (0x3B10528, 0x3B10578, 0x3B10998)  # message, response and first argument registers
 SMU_PSMU = (0x3B10A20, 0x3B10A80, 0x3B10A88)
@@ -186,8 +208,18 @@ def remove(path):
         pass
 
 
+def cpu_list(text):
+    """Expand a kernel CPU list such as "0-3,5"."""
+    result = []
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        result += range(int(first), int(last or first) + 1)
+    return result
+
+
 def cpus():
-    return sorted(int(name[3:]) for name in os.listdir("/sys/devices/system/cpu") if re.fullmatch(r"cpu\d+", name))
+    """The online logical CPUs: an offline one has no MSR device and no topology."""
+    return cpu_list(read_text("/sys/devices/system/cpu/online"))
 
 
 def core_cpus():
@@ -246,10 +278,13 @@ def detect_cpu():
     name = fields.get("model name", "unknown CPU")
     if fields.get("vendor_id") == "AuthenticAMD":
         return detect_amd(fields)
+    if fields.get("vendor_id") == "GenuineIntel" and fields.get("cpu family") == "6" and model in HYBRID_MODELS:
+        return detect_hybrid(model, name)
     if fields.get("vendor_id") != "GenuineIntel" or fields.get("cpu family") != "6" or model not in SUPPORTED_MODELS:
         sys.exit(
             f"turboctl: {name} (model {model:#x}) is not supported; "
-            "supported CPUs are Intel Core 4th to 10th generation (Haswell to Comet Lake) and AMD Ryzen"
+            "supported CPUs are Intel Core 4th to 10th generation (Haswell to Comet Lake), "
+            "Intel Core 12th generation and later (Alder Lake to Panther Lake) and AMD Ryzen"
         )
     cores = int(fields.get("cpu cores", "0"))
     if not 1 <= cores <= MAX_CORES:
@@ -267,10 +302,72 @@ def detect_cpu():
         "tjmax": tjmax,
         "base_ratio": (platform >> 8) & 0xFF,
         "ratio_writable": bool(platform >> 28 & 1),
-        "tcc_writable": bool(platform >> 30 & 1),
+        "tcc_writable": tcc_writable(platform),
         "power_unit": 1 << (rdmsr(MSR_RAPL_UNIT) & 0xF),  # steps per watt
         "time_unit": 0.5 ** ((rdmsr(MSR_RAPL_UNIT) >> 16) & 0xF),  # seconds per step
     }
+
+
+def tcc_writable(platform):
+    # Bit 30 says the offset is programmable; bit 31 of MSR 0x1A2 says the firmware locked it.
+    return bool(platform >> 30 & 1) and not rdmsr(MSR_TEMP_TARGET) >> 31 & 1
+
+
+def detect_hybrid(model, name):
+    """Hybrid Intel Core: ratio writes are ignored (seen on a Panther Lake), the power limits are not."""
+    ensure_msr()
+    platform = rdmsr(MSR_PLATFORM_INFO)
+    max_freq = (rdmsr(MSR_TURBO_RATIO_LIMIT) & 0xFF) * 100
+    types = core_types(max_freq)
+    return {
+        "name": re.sub(r"\s+", " ", name),
+        "model": model,
+        "generation": HYBRID_MODELS[model],
+        "tested": model in TESTED_MODELS,
+        "hybrid": True,
+        "cores": sum(len(kind["cpus"]) for kind in types),
+        # The 1-core turbo ratio: cpuinfo_max_freq drops to the base frequency while turbo is off.
+        "max_freq": max_freq,
+        "core_types": types,
+        "min_freq": MIN_FREQ,
+        "tjmax": (rdmsr(MSR_TEMP_TARGET) >> 16) & 0xFF or 100,
+        "base_ratio": (platform >> 8) & 0xFF,
+        "ratio_writable": False,
+        "tcc_writable": tcc_writable(platform),
+        "power_unit": 1 << (rdmsr(MSR_RAPL_UNIT) & 0xF),
+        "time_unit": 0.5 ** ((rdmsr(MSR_RAPL_UNIT) >> 16) & 0xF),
+    }
+
+
+def core_types(p_max_freq):
+    """Group the cores by type: P, E and, when there are two kinds of E-cores, low-power E (LP-E).
+
+    The kernel lists P-cores in cpu_core and E-cores in cpu_atom. LP-E cores are the E-cores
+    outside the L3 cache, in the SoC tile (Meteor Lake, Panther Lake). Each type gets its highest frequency.
+    """
+    try:
+        with open(CORE_TYPES_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        pass
+    online = cpus()
+    p_cores = [c for c in cpu_list(read_text("/sys/devices/cpu_core/cpus")) if c in online]
+    atoms = [c for c in cpu_list(read_text("/sys/devices/cpu_atom/cpus")) if c in online]
+    in_l3 = [c for c in atoms if os.path.exists(f"/sys/devices/system/cpu/cpu{c}/cache/index3")]
+    lp_e = [c for c in atoms if c not in in_l3]
+    # Lunar Lake has no E-core in the L3: its E-cores are all of one kind.
+    groups = [("p", p_cores)] + ([("e", in_l3), ("lpe", lp_e)] if in_l3 and lp_e else [("e", atoms)] if atoms else [])
+    turbo = get_turbo()
+    types = []
+    for key, members in groups:
+        # Without turbo, cpuinfo_max_freq is the base frequency: the P maximum comes from MSR 0x1AD.
+        freq = max(round_mhz(read_text(f"/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")) for c in members)
+        types.append({"type": key, "cpus": members, "max_freq": p_max_freq if key == "p" else freq})
+    if turbo and len(online) == len(cpu_list(read_text("/sys/devices/system/cpu/present"))):
+        os.makedirs(os.path.dirname(CORE_TYPES_FILE), exist_ok=True)
+        with open(CORE_TYPES_FILE, "w") as f:
+            json.dump(types, f)
+    return types
 
 
 def get_ratios(cpu):
@@ -497,7 +594,7 @@ def detect_amd(fields):
         # cpuinfo_max_freq drops to the base frequency while turbo is off; amd_pstate_max_freq does not.
         "max_freq": round_mhz(read_text(policy + "/amd_pstate_max_freq" if os.path.exists(
             policy + "/amd_pstate_max_freq") else policy + "/cpuinfo_max_freq")),
-        "min_freq": AMD_MIN_FREQ,
+        "min_freq": MIN_FREQ,
         "smu": None,
         "smu_note": None,
         "tctl": False,
@@ -520,7 +617,7 @@ def detect_amd(fields):
 
 def amd_limits(cpu):
     """Return the limits in place: max frequency, and power and temperature from the SMU."""
-    limits = {"max_freq": round_mhz(read_text(policies()[0] + "/scaling_max_freq"))}
+    limits = {"max_freq": max_freq_cap()}
     if cpu["smu"]:
         table = cpu["smu"].table()
         limits["power"] = table(PM_STAPM_LIMIT)
@@ -574,11 +671,15 @@ def amd_valid(profile, cpu, factory):
     )
 
 
-def amd_write_max_freq(mhz):
-    """Cap every core; run after the turbo switch, which resets the cap."""
-    for policy in policies():
-        # Without turbo the hardware ceiling drops to the base frequency.
-        target = min(mhz * 1000, int(read_text(policy + "/cpuinfo_max_freq")))
+def write_max_freq(mhz, paths=None):
+    """Cap every core, or the cpufreq directories given; run after the turbo switch, which resets the cap."""
+    for policy in paths or policies():
+        # Without turbo the hardware ceiling drops to the base frequency, but a core brought
+        # online while turbo is off still shows its turbo maximum in cpuinfo_max_freq.
+        ceiling = int(read_text(policy + "/cpuinfo_max_freq"))
+        if os.path.exists(policy + "/base_frequency") and not get_turbo():
+            ceiling = min(ceiling, int(read_text(policy + "/base_frequency")))
+        target = min(mhz * 1000, ceiling)
         write_text(policy + "/scaling_max_freq", str(target))
         # Right after a turbo switch, the kernel takes a moment to apply the new cap.
         for _ in range(20):
@@ -655,7 +756,7 @@ def amd_active_limits(cpu):
     return limits
 
 
-def amd_freqs():
+def cpufreq_freqs():
     path = "/sys/devices/system/cpu/cpu{}/cpufreq/scaling_cur_freq"
     return [round(int(read_text(path.format(c))) / 1000) for c in core_cpus()]
 
@@ -667,6 +768,14 @@ def is_amd(cpu):
     return cpu.get("vendor") == "amd"
 
 
+def is_hybrid(cpu):
+    return bool(cpu.get("hybrid"))
+
+
+def max_freq_cap():
+    return round_mhz(read_text(policies()[0] + "/scaling_max_freq"))
+
+
 def factory_limits(cpu):
     """Return the limits the firmware set at boot."""
     try:
@@ -674,7 +783,9 @@ def factory_limits(cpu):
             factory = json.load(f)
         if is_amd(cpu) and set(amd_limits(cpu)) <= set(factory):
             return factory
-        if not is_amd(cpu) and len(factory["ratios"]) == cpu["cores"]:
+        if is_hybrid(cpu) and "max_freq" in factory:
+            return factory
+        if not is_amd(cpu) and not is_hybrid(cpu) and len(factory["ratios"]) == cpu["cores"]:
             # Recorded before turboctl 1.2 changed PL2 and tau; the MSR still holds them.
             for key, value in msr_power(cpu).items():
                 factory.setdefault(key, value)
@@ -684,6 +795,8 @@ def factory_limits(cpu):
     # Nothing written yet this boot, so the registers still hold the factory values.
     if is_amd(cpu):
         return dict(amd_limits(cpu), max_freq=cpu["max_freq"])
+    if is_hybrid(cpu):
+        return dict(msr_power(cpu), max_freq=cpu["max_freq"], tcc=get_tcc(cpu))
     return dict(msr_power(cpu), ratios=get_ratios(cpu), tcc=get_tcc(cpu))
 
 
@@ -698,20 +811,29 @@ def record_factory_limits(cpu):
 def bounds(cpu, factory):
     if is_amd(cpu):
         return amd_bounds(cpu, factory)
-    return {
-        "ratio": [cpu["base_ratio"], max(factory["ratios"])],
+    power = {
         "pl1": [max(5, round(factory["pl1"] * 0.3)), int(factory["pl1"])],
         # Factory PL2 and window as they are (58.75 W, not 58), so "stock" and "cool" keep them exactly.
         "pl2": [max(5, round(factory["pl1"] * 0.3)), max(factory["pl1"], factory["pl2"])],
         "tau": [min(1, factory["tau"]), factory["tau"]],
-        "tcc": [max(60, cpu["tjmax"] - 35), cpu["tjmax"]],
-        "undervolt": [UNDERVOLT_MIN, 0],
     }
+    tcc = {"tcc": [max(60, cpu["tjmax"] - 35), cpu["tjmax"]]}
+    if is_hybrid(cpu):
+        cores = {}
+        for kind in cpu["core_types"]:
+            cores["max_freq_" + kind["type"]] = [cpu["min_freq"], kind["max_freq"]]
+        for kind in cpu["core_types"]:
+            # CPU 0 cannot go offline (it has no "online" switch).
+            cores["cores_" + kind["type"]] = [1 if 0 in kind["cpus"] else 0, len(kind["cpus"])]
+        return {**cores, **power, **(tcc if cpu["tcc_writable"] else {})}
+    return {"ratio": [cpu["base_ratio"], max(factory["ratios"])], **power, **tcc, "undervolt": [UNDERVOLT_MIN, 0]}
 
 
 def build_profiles(cpu, factory):
     if is_amd(cpu):
         stock, cool = amd_stock(cpu, factory), amd_cool(cpu, factory)
+    elif is_hybrid(cpu):
+        stock, cool = hybrid_stock(cpu, factory), hybrid_cool(cpu, factory)
     else:
         limits = bounds(cpu, factory)
         stock = {
@@ -742,14 +864,75 @@ def build_profiles(cpu, factory):
     return profiles
 
 
+def all_cores(cpu):
+    """Every core online at its highest frequency."""
+    full = {}
+    for kind in cpu["core_types"]:
+        full["max_freq_" + kind["type"]] = kind["max_freq"]
+        full["cores_" + kind["type"]] = len(kind["cpus"])
+    return full
+
+
+def hybrid_stock(cpu, factory):
+    limits = bounds(cpu, factory)
+    stock = dict(all_cores(cpu), pl1=int(factory["pl1"]), pl2=limits["pl2"][1], tau=limits["tau"][1])
+    if "tcc" in limits:
+        stock["tcc"] = factory["tcc"]
+    return stock
+
+
+def hybrid_cool(cpu, factory):
+    """55 % of PL1, PL2 10 W above it for 8 s, throttle 15 C below TjMax if allowed.
+
+    These laptops often ship with a PL1 far above the CPU's rating (65 W for a 25 W
+    Core Ultra X7 358H), and their factory PL2 alone reaches TjMax: 98 C within 17 s
+    there. With 35 W, 45 W and 8 s, a sustained all-core load stays at 83 C.
+    """
+    limits = bounds(cpu, factory)
+    pl1 = max(limits["pl1"][0], int(factory["pl1"] * 0.55))
+    cool = dict(all_cores(cpu), pl1=pl1, pl2=min(limits["pl2"][1], pl1 + 10), tau=min(limits["tau"][1], 8))
+    if "tcc" in limits:
+        cool["tcc"] = max(limits["tcc"][0], min(factory["tcc"], cpu["tjmax"] - 15))
+    return cool
+
+
+def valid_power(profile, limits):
+    pl1, pl2, tau = profile.get("pl1"), profile.get("pl2"), profile.get("tau")
+    return (
+        type(pl1) is int
+        and limits["pl1"][0] <= pl1 <= limits["pl1"][1]
+        and type(pl2) in (int, float)
+        and max(pl1, limits["pl2"][0]) <= pl2 <= limits["pl2"][1]
+        and type(tau) in (int, float)
+        and limits["tau"][0] <= tau <= limits["tau"][1]
+    )
+
+
+def hybrid_valid(profile, cpu, factory):
+    limits = bounds(cpu, factory)
+    return (
+        set(profile) == {"turbo", *fields(cpu)}
+        and isinstance(profile["turbo"], bool)
+        and all(
+            type(profile[key]) is int and low <= profile[key] <= high
+            for key, (low, high) in limits.items() if key.startswith(("max_freq_", "cores_"))
+        )
+        and all(profile[key] % 100 == 0 for key in limits if key.startswith("max_freq_"))
+        and valid_power(profile, limits)
+        and ("tcc" not in limits or type(profile["tcc"]) is int
+             and limits["tcc"][0] <= profile["tcc"] <= limits["tcc"][1])
+    )
+
+
 def valid_profile(profile, cpu, factory):
     if not isinstance(profile, dict):
         return False
     if is_amd(cpu):
         return amd_valid(profile, cpu, factory)
+    if is_hybrid(cpu):
+        return hybrid_valid(profile, cpu, factory)
     limits = bounds(cpu, factory)
     ratios, tcc = profile.get("ratios"), profile.get("tcc")
-    pl1, pl2, tau = profile.get("pl1"), profile.get("pl2"), profile.get("tau")
     low, high = limits["ratio"]
     return (
         isinstance(profile.get("turbo"), bool)
@@ -757,12 +940,7 @@ def valid_profile(profile, cpu, factory):
         and len(ratios) == cpu["cores"]
         and all(type(r) is int and low <= r <= high for r in ratios)
         and ratios == sorted(ratios, reverse=True)  # the CPU expects no rise with more active cores
-        and type(pl1) is int
-        and limits["pl1"][0] <= pl1 <= limits["pl1"][1]
-        and type(pl2) in (int, float)
-        and max(pl1, limits["pl2"][0]) <= pl2 <= limits["pl2"][1]
-        and type(tau) in (int, float)
-        and limits["tau"][0] <= tau <= limits["tau"][1]
+        and valid_power(profile, limits)
         and type(tcc) is int
         and limits["tcc"][0] <= tcc <= limits["tcc"][1]
     )
@@ -774,7 +952,7 @@ def load_custom(cpu, factory):
             profile = json.load(f)
     except (OSError, ValueError):
         return None
-    if isinstance(profile, dict) and not is_amd(cpu) and "pl2" not in profile:
+    if isinstance(profile, dict) and not is_amd(cpu) and not is_hybrid(cpu) and "pl2" not in profile:
         # Saved before turboctl 1.2: keep the factory PL2 and window it was running with.
         limits = bounds(cpu, factory)
         profile.update(pl2=limits["pl2"][1], tau=limits["tau"][1])
@@ -843,6 +1021,8 @@ def apply(cpu, profiles, name):
     try:
         remove(APPLIED_FILE)
         record_factory_limits(cpu)
+        if is_hybrid(cpu):
+            bring_cores_online(cpu, profile)
         if profile["turbo"] and not is_amd(cpu):
             clear_turbo_disable_bit()
         # Turbo stays off until every limit is confirmed, and stays off on failure.
@@ -853,7 +1033,10 @@ def apply(cpu, profiles, name):
                 with open(APPLIED_FILE, "w") as f:
                     json.dump({key: profile[key] for key in ("power", "temp") if key in profile}, f)
             set_turbo(profile["turbo"])
-            amd_write_max_freq(profile["max_freq"])
+            write_max_freq(profile["max_freq"])
+        elif is_hybrid(cpu):
+            set_turbo(profile["turbo"])
+            set_cores(cpu, profile)
         else:
             write_undervolt(checked_undervolt())
             set_turbo(profile["turbo"])
@@ -865,6 +1048,42 @@ def apply(cpu, profiles, name):
         sys.exit(f"turboctl: {getattr(err, 'strerror', None) or err}; turbo left disabled")
     finally:
         os.close(fd)
+
+
+def cpu_online(c):
+    return c == 0 or read_text(f"/sys/devices/system/cpu/cpu{c}/online") == "1"
+
+
+def wanted_cores(cpu, profile):
+    """Which cores the profile keeps online: the first ones of each type."""
+    wanted = {}
+    for kind in cpu["core_types"]:
+        for index, c in enumerate(kind["cpus"]):
+            wanted[c] = index < profile["cores_" + kind["type"]]
+    return wanted
+
+
+def bring_cores_online(cpu, profile):
+    """Run before the turbo switch: a core brought online after it keeps a stale cpuinfo_max_freq."""
+    for c, online in wanted_cores(cpu, profile).items():
+        if online and not cpu_online(c):
+            write_text(f"/sys/devices/system/cpu/cpu{c}/online", "1")
+
+
+def set_cores(cpu, profile):
+    """Bring the first cores of each type online, cap them, then take the others offline.
+
+    A sched_ext scheduler restarts on each change (about a second); unchanged cores are left alone.
+    """
+    wanted = wanted_cores(cpu, profile)
+    bring_cores_online(cpu, profile)
+    for kind in cpu["core_types"]:
+        paths = [f"/sys/devices/system/cpu/cpu{c}/cpufreq" for c in kind["cpus"] if wanted[c]]
+        if paths:
+            write_max_freq(profile["max_freq_" + kind["type"]], paths)
+    for c, online in wanted.items():
+        if not online and cpu_online(c):
+            write_text(f"/sys/devices/system/cpu/cpu{c}/online", "0")
 
 
 def watch(cpu):
@@ -1051,11 +1270,17 @@ def cpu_active_limits(cpu):
 
 def core_freqs(cpu):
     """MHz of each physical core."""
-    return amd_freqs() if is_amd(cpu) else [ratio * 100 for ratio in core_ratios()]
+    return cpufreq_freqs() if is_amd(cpu) or is_hybrid(cpu) else [ratio * 100 for ratio in core_ratios()]
 
 
 def fields(cpu):
-    return amd_fields(cpu) if is_amd(cpu) else ["ratios", "pl1", "pl2", "tau", "tcc"]
+    if is_amd(cpu):
+        return amd_fields(cpu)
+    if is_hybrid(cpu):
+        types = [kind["type"] for kind in cpu["core_types"]]
+        return (["max_freq_" + t for t in types] + ["cores_" + t for t in types] + ["pl1", "pl2", "tau"]
+                + (["tcc"] if cpu["tcc_writable"] else []))
+    return ["ratios", "pl1", "pl2", "tau", "tcc"]
 
 
 def current_values(cpu):
@@ -1070,7 +1295,20 @@ def current_values(cpu):
         power = power_limits(cpu)
     except (OSError, Unsupported):
         power = {"pl1": None, "pl2": None, "tau": None}
+    if is_hybrid(cpu):
+        return dict(power, **core_values(cpu), tcc=get_tcc(cpu))
     return dict(power, ratios=get_ratios(cpu), tcc=get_tcc(cpu))
+
+
+def core_values(cpu):
+    """Active cores and frequency cap of each core type (None for a type with every core offline)."""
+    values = {}
+    for kind in cpu["core_types"]:
+        online = [c for c in kind["cpus"] if cpu_online(c)]
+        path = f"/sys/devices/system/cpu/cpu{online[0]}/cpufreq/scaling_max_freq" if online else None
+        values["max_freq_" + kind["type"]] = round_mhz(read_text(path)) if path else None
+        values["cores_" + kind["type"]] = len(online)
+    return values
 
 
 def amd_status(cpu, profiles):
@@ -1099,6 +1337,9 @@ def status(cpu, profiles):
     print(f"cpu           : {cpu['name']}, {cpu['generation']}, {cpu['cores']} cores{note}")
     print(f"saved profile : {saved_profile(profiles)}")
     print(f"turbo         : {'enabled' if get_turbo() else 'disabled'}")
+    if is_hybrid(cpu):
+        hybrid_status(cpu)
+        return
     ratios = " / ".join(f"{r / 10:.1f}" for r in get_ratios(cpu))
     print(f"ratios 1-{cpu['cores']}c   : {ratios} GHz{'' if cpu['ratio_writable'] else ' (locked)'}")
     try:
@@ -1110,6 +1351,23 @@ def status(cpu, profiles):
     print(f"undervolt     : {get_undervolt()} mV (saved {saved_undervolt()} mV)")
     if undervolt_crash():
         print(f"                reset to 0 after an unclean shutdown at {undervolt_crash()} mV")
+
+
+def hybrid_status(cpu):
+    values = core_values(cpu)
+    for kind in cpu["core_types"]:
+        name = CORE_TYPE_NAMES[kind["type"]]
+        freq = values["max_freq_" + kind["type"]]
+        cap = f"max {freq / 1000:.1f} GHz" if freq else "max -"
+        active = f"{values['cores_' + kind['type']]}/{len(kind['cpus'])} active"
+        print(f"{name + ' cores':<14}: {active}, {cap} (hardware {kind['max_freq'] / 1000:.1f} GHz)")
+    try:
+        power = power_limits(cpu)
+        print(f"PL1 / PL2     : {power['pl1']:g} W over {power['tau']:g} s / {power['pl2']:g} W")
+    except (OSError, Unsupported) as err:
+        print(f"PL1 / PL2     : unavailable ({err})")
+    print(f"throttle at   : {get_tcc(cpu)} C (TjMax {cpu['tjmax']} C){'' if cpu['tcc_writable'] else ' (locked)'}")
+    print("turbo ratios  : set by the firmware; undervolt: not available on this generation")
 
 
 def on_battery():
@@ -1159,8 +1417,8 @@ def handle_request(cpu, factory, raw):
             set_update_interval(request["update_interval"])
             return None
         if "undervolt" in request:
-            if is_amd(cpu):
-                return "undervolting is not available on AMD CPUs"
+            if is_amd(cpu) or is_hybrid(cpu):
+                return "undervolting is not available on this CPU"
             if not valid_undervolt(request["undervolt"]):
                 return "undervolt out of range"
             set_undervolt(request["undervolt"])
@@ -1209,6 +1467,9 @@ def serve(cpu):
         values = current_values(cpu)
         if is_amd(cpu):
             writable = {key: True for key in amd_fields(cpu)}
+        elif is_hybrid(cpu):
+            power = values["pl1"] is not None
+            writable = {key: key.startswith(("max_freq_", "cores_", "tcc")) or power for key in fields(cpu)}
         else:
             power = values["pl1"] is not None
             writable = {"ratios": cpu["ratio_writable"], "tcc": cpu["tcc_writable"], "pl1": power, "pl2": power}
@@ -1228,8 +1489,8 @@ def serve(cpu):
             "freqs": core_freqs(cpu),
             "limits": limits,
             "notes": [cpu["smu_note"]] if is_amd(cpu) and cpu["smu_note"] else [],
-            "undervolt": None if is_amd(cpu) else saved_undervolt(),
-            "undervolt_crash": None if is_amd(cpu) else undervolt_crash(),
+            "undervolt": None if is_amd(cpu) or is_hybrid(cpu) else saved_undervolt(),
+            "undervolt_crash": None if is_amd(cpu) or is_hybrid(cpu) else undervolt_crash(),
             "tau_steps": None if is_amd(cpu) else window_steps(cpu, factory),
             "update_interval": saved_update_interval(),
             "error": error,
@@ -1494,7 +1755,7 @@ def main():
         return
     commands = (
         "status", "monitor", "serve", "watch", "update", "update-interval", "apply", "set", "undervolt", "uvtest",
-        "clean-shutdown",
+        "clean-shutdown", "cores-online",
     )
     if command not in commands or len(args) > (3 if command == "uvtest" else 2):
         sys.exit(__doc__)
@@ -1521,8 +1782,18 @@ def main():
         return
 
     cpu = detect_cpu()
-    if is_amd(cpu) and command in ("undervolt", "uvtest"):
-        sys.exit("turboctl: undervolting is not available on AMD CPUs")
+    if command == "cores-online":
+        # A sleep with cores offline froze a Core Ultra laptop: sleep with all of them,
+        # turboctl.service applies the profile again on resume.
+        if is_hybrid(cpu):
+            fd = lock(APPLY_LOCK)
+            try:
+                bring_cores_online(cpu, all_cores(cpu))
+            finally:
+                os.close(fd)
+        return
+    if (is_amd(cpu) or is_hybrid(cpu)) and command in ("undervolt", "uvtest"):
+        sys.exit("turboctl: undervolting is not available on this CPU")
     try:
         if command == "undervolt":
             values = parse_mv(args[1:], 1)
