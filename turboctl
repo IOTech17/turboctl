@@ -31,6 +31,7 @@ import os
 import re
 import select
 import shutil
+import socket
 import stat
 import struct
 import subprocess
@@ -41,7 +42,7 @@ import time
 import urllib.error
 import urllib.request
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 STATE_DIR = "/var/lib/turboctl"
 PROFILE_FILE = STATE_DIR + "/profile"
@@ -70,12 +71,15 @@ UPDATE_PRESET = "/etc/systemd/system-preset/80-turboctl-update.preset"
 UPDATE_HOLD_DIR = "/etc/turboctl/update-hold.d"
 # Factory limits, captured before turboctl's first write of each boot.
 FACTORY_FILE = "/run/turboctl/factory.json"
+# AMD: the firmware sets lower limits when it starts on battery, so the ones of the last start on
+# mains are kept and used in their place.
+AMD_MAINS_FACTORY_FILE = STATE_DIR + "/factory-mains.json"
 # Hybrid Intel core types, recorded while every core is online: an offline core no longer shows its type.
 CORE_TYPES_FILE = "/run/turboctl/core-types.json"
 # Power and temperature limits written to the SMU this boot, kept by "watch".
 APPLIED_FILE = "/run/turboctl/applied.json"
 APPLY_LOCK = "/run/turboctl/apply.lock"
-WATCH_SECONDS = 3
+WATCH_SECONDS = 30  # "watch" also checks right after each charger or battery event
 
 NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"  # intel_pstate
 BOOST = "/sys/devices/system/cpu/cpufreq/boost"  # acpi-cpufreq
@@ -157,6 +161,13 @@ SMU_TEST = 0x1
 SMU_SET_STAPM, SMU_SET_SLOW, SMU_SET_TCTL = 0x14, 0x16, 0x19  # MP1, in mW and C
 SMU_TABLE_VERSION, SMU_TABLE_ADDRESS, SMU_TABLE_TRANSFER = 0x6, 0x66, 0x65  # PSMU
 SMU_LOCK = "/run/turboctl/smu.lock"
+# The BIOS sends its own power limits to the SMU on charger and battery events: no request
+# this long after one. POWER_EVENT_FILE's mtime is the last event any turboctl process saw.
+SMU_QUIET_SECONDS = 10
+POWER_EVENT_FILE = "/run/turboctl/power-event"
+SMU_HUNG_FILE = "/run/turboctl/smu-hung"  # the SMU stopped answering: no more requests this boot
+SMU_TABLE_MAX_AGE = 1  # seconds a PM table read is reused
+NETLINK_KOBJECT_UEVENT = 15
 # Floats in the PM table: limits and current values, in W and C.
 PM_STAPM_LIMIT, PM_STAPM_VALUE, PM_FAST_LIMIT, PM_SLOW_LIMIT, PM_SLOW_VALUE = 0x0, 0x4, 0x8, 0x10, 0x14
 PM_TCTL_LIMIT, PM_TCTL_VALUE = 0x40, 0x44  # only in the table versions below
@@ -499,7 +510,11 @@ def round_mhz(khz):
 class Smu:
     """Mailboxes of the AMD system management unit, reached through SMN registers.
 
-    Every request holds a lock: two interleaved requests would write to the wrong register.
+    Two interleaved requests write to the wrong register and can hang the SMU, and the GPU
+    with it. turboctl's own requests hold a lock, but the BIOS uses the same mailbox through
+    the same index and data registers (AMD's ACPI library ALIB, run on charger and battery
+    events), with no lock to share. So requests wait until SMU_QUIET_SECONDS after the last
+    power supply event, and until the mailbox has answered its previous message.
     """
 
     def __init__(self):
@@ -507,6 +522,46 @@ class Smu:
         os.makedirs(os.path.dirname(SMU_LOCK), exist_ok=True)
         self.lock = os.open(SMU_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
         self.table_address = None
+        self.cached_table, self.cached_at = None, 0.0
+        try:  # kernel uevents, to see the power supply events
+            self.events = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK,
+                                        NETLINK_KOBJECT_UEVENT)
+            self.events.bind((0, 1))
+        except OSError:
+            self.events = None
+
+    def last_power_event(self):
+        """Read the pending uevents; return the time of the last power supply event seen."""
+        seen = False
+        while self.events:
+            try:
+                data = self.events.recv(65536)
+            except BlockingIOError:
+                break
+            except OSError:  # ENOBUFS: events were lost, one of them may have been a power event
+                seen = True
+                continue
+            seen = seen or b"SUBSYSTEM=power_supply" in data.split(b"\0")
+        if seen:
+            with open(POWER_EVENT_FILE, "a"):
+                pass
+            now = time.time()
+            os.utime(POWER_EVENT_FILE, (now, now))
+        try:
+            return os.stat(POWER_EVENT_FILE).st_mtime
+        except FileNotFoundError:
+            return 0.0
+
+    def quiet_in(self):
+        """Seconds until the SMU may be used: 0 once SMU_QUIET_SECONDS passed since the last power event."""
+        return max(0.0, self.last_power_event() + SMU_QUIET_SECONDS - time.time())
+
+    def wait_answer(self, response_reg):
+        """Return the response register once it is set, or 0 after a second."""
+        deadline = time.monotonic() + 1
+        while not (response := self.read(response_reg)) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        return response
 
     def read(self, address):
         os.pwrite(self.fd, struct.pack("<I", address), SMN_INDEX)
@@ -519,17 +574,23 @@ class Smu:
     def request(self, mailbox, message, argument=0):
         """Send one message; return the response code and the six argument registers."""
         message_reg, response_reg, args_reg = mailbox
+        if os.path.exists(SMU_HUNG_FILE):
+            raise OSError(errno.EIO, "the SMU stopped answering this boot; turboctl leaves it alone until a reboot")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
         try:
+            while (wait := self.quiet_in()) > 0:
+                time.sleep(min(wait, 1))
+            # Zero means the previous message, maybe the BIOS's, is still being handled.
+            if not self.wait_answer(response_reg):
+                raise OSError(errno.EBUSY, "the SMU mailbox is busy")
             self.write(response_reg, 0)
             for index in range(6):
                 self.write(args_reg + 4 * index, argument if index == 0 else 0)
             self.write(message_reg, message)
-            deadline = time.monotonic() + 1
-            while not (response := self.read(response_reg)):
-                if time.monotonic() > deadline:
-                    raise OSError(errno.ETIMEDOUT, f"the SMU did not answer message {message:#x}")
-                time.sleep(0.001)
+            if not (response := self.wait_answer(response_reg)):
+                with open(SMU_HUNG_FILE, "w"):
+                    pass
+                raise OSError(errno.ETIMEDOUT, f"the SMU did not answer message {message:#x}")
             return response, [self.read(args_reg + 4 * index) for index in range(6)]
         finally:
             fcntl.flock(self.lock, fcntl.LOCK_UN)
@@ -552,8 +613,15 @@ class Smu:
         self.table_address = address
         self.table()  # fails here rather than later if /dev/mem is refused
 
-    def table(self):
-        """Return the start of the PM table, refreshed, as a function of offset -> float."""
+    def table(self, fresh=False):
+        """Return the start of the PM table as a function of offset -> float.
+
+        Unless fresh, a read from the last second is reused, and so is an older one while
+        the SMU must be left alone after a power event.
+        """
+        if self.cached_table and not fresh:
+            if time.monotonic() - self.cached_at < SMU_TABLE_MAX_AGE or self.quiet_in() > 0:
+                return self.cached_table
         for _attempt in range(3):
             if self.request(SMU_PSMU, SMU_TABLE_TRANSFER)[0] == SMU_OK:
                 break
@@ -571,7 +639,9 @@ class Smu:
             os.close(fd)
         data = area[offset:offset + PM_TABLE_BYTES]
         area.close()
-        return lambda at: round(struct.unpack_from("<f", data, at)[0], 1)
+        self.cached_table = lambda at: round(struct.unpack_from("<f", data, at)[0], 1)
+        self.cached_at = time.monotonic()
+        return self.cached_table
 
     def set(self, message, value):
         response = self.request(SMU_MP1, message, value)[0]
@@ -615,11 +685,11 @@ def detect_amd(fields):
     return cpu
 
 
-def amd_limits(cpu):
+def amd_limits(cpu, fresh=False):
     """Return the limits in place: max frequency, and power and temperature from the SMU."""
     limits = {"max_freq": max_freq_cap()}
     if cpu["smu"]:
-        table = cpu["smu"].table()
+        table = cpu["smu"].table(fresh)
         limits["power"] = table(PM_STAPM_LIMIT)
         limits["slow"] = table(PM_SLOW_LIMIT)
         limits["fast"] = table(PM_FAST_LIMIT)
@@ -700,7 +770,7 @@ def amd_write_limits(cpu, profile):
     smu.set(SMU_SET_SLOW, profile["power"] * 1000)
     if cpu["tctl"]:
         smu.set(SMU_SET_TCTL, profile["temp"])
-    applied = amd_limits(cpu)
+    applied = amd_limits(cpu, fresh=True)
     if applied["power"] != profile["power"] or applied["slow"] != profile["power"]:
         raise OSError(errno.EIO, f"power limit not applied, read {applied['power']:g} / {applied['slow']:g} W")
     if cpu["tctl"] and applied["temp"] != profile["temp"]:
@@ -794,7 +864,14 @@ def factory_limits(cpu):
         pass
     # Nothing written yet this boot, so the registers still hold the factory values.
     if is_amd(cpu):
-        return dict(amd_limits(cpu), max_freq=cpu["max_freq"])
+        factory = dict(amd_limits(cpu), max_freq=cpu["max_freq"])
+        if "power" in factory and not on_mains():
+            try:
+                with open(AMD_MAINS_FACTORY_FILE) as f:
+                    factory = json.load(f)
+            except (OSError, ValueError):
+                pass
+        return factory
     if is_hybrid(cpu):
         return dict(msr_power(cpu), max_freq=cpu["max_freq"], tcc=get_tcc(cpu))
     return dict(msr_power(cpu), ratios=get_ratios(cpu), tcc=get_tcc(cpu))
@@ -803,9 +880,14 @@ def factory_limits(cpu):
 def record_factory_limits(cpu):
     """Save the factory limits before the first write of this boot (/run is emptied at boot)."""
     if not os.path.exists(FACTORY_FILE):
+        factory = factory_limits(cpu)
+        if is_amd(cpu) and "power" in factory and on_mains():
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(AMD_MAINS_FACTORY_FILE, "w") as f:
+                json.dump(factory, f)
         os.makedirs(os.path.dirname(FACTORY_FILE), exist_ok=True)
         with open(FACTORY_FILE, "w") as f:
-            json.dump(factory_limits(cpu), f)
+            json.dump(factory, f)
 
 
 def bounds(cpu, factory):
@@ -1090,20 +1172,33 @@ def watch(cpu):
     """Write the AMD power and temperature limits again when the firmware raises them.
 
     A power profile change (power-profiles-daemon, amd_pmf) restores the firmware's power
-    limits. Lower limits set by the firmware, as in power saving mode, are left in place.
+    limits, and so does the BIOS on charger and battery events. Lower limits set by the
+    firmware, as in power saving mode, are left in place. The check runs every WATCH_SECONDS
+    and after each power supply event, once the SMU may be used again (see Smu). Raised
+    limits mean the firmware has just used the SMU, whatever made it do so: they are written
+    again SMU_QUIET_SECONDS later.
     """
     if not is_amd(cpu) or not cpu["smu"]:
         return
+    smu = cpu["smu"]
     last_error = None
+    due = None  # when to write limits found raised
     while True:
-        time.sleep(WATCH_SECONDS)
+        timeout = WATCH_SECONDS if due is None else max(0, due - time.monotonic())
+        select.select([smu.events] if smu.events else [], [], [], timeout)
+        smu.last_power_event()  # reads the events, so the next select waits again
         fd = lock(APPLY_LOCK)
         try:
             with open(APPLIED_FILE) as f:
                 applied = json.load(f)
-            current = amd_limits(cpu)
+            current = amd_limits(cpu, fresh=True)
             too_hot = "temp" in applied and current["temp"] > applied["temp"]
-            if max(current["power"], current["slow"]) > applied["power"] or too_hot:
+            if not (max(current["power"], current["slow"]) > applied["power"] or too_hot):
+                due = None
+            elif due is None or time.monotonic() < due:
+                due = due or time.monotonic() + SMU_QUIET_SECONDS
+            else:
+                due = None
                 amd_write_limits(cpu, applied)
                 print(f"limits raised by the firmware, set back to {applied['power']} W", flush=True)
             last_error = None
@@ -1368,6 +1463,17 @@ def hybrid_status(cpu):
         print(f"PL1 / PL2     : unavailable ({err})")
     print(f"throttle at   : {get_tcc(cpu)} C (TjMax {cpu['tjmax']} C){'' if cpu['tcc_writable'] else ' (locked)'}")
     print("turbo ratios  : set by the firmware; undervolt: not available on this generation")
+
+
+def on_mains():
+    """True while a charger is plugged in."""
+    for supply in glob.glob("/sys/class/power_supply/*"):
+        try:
+            if read_text(supply + "/type") == "Mains" and read_text(supply + "/online") == "1":
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def on_battery():

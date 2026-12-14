@@ -224,13 +224,23 @@ On AMD:
 | Turbo on/off | `cpufreq/boost` |
 
 The firmware puts its own power limits back when the power profile changes (balanced,
-performance, power saver) or when the charger is plugged in or out. `turboctl-watch.service`
-checks every 3 seconds and lowers them again; lower limits set by the firmware, as in power
+performance, power saver) or when the charger is plugged in or out; some laptops also do it
+on battery events, every minute or two. `turboctl-watch.service` lowers them again after each
+charger or battery event and every 30 seconds; lower limits set by the firmware, as in power
 saver mode on battery, are left in place.
+
+The BIOS sends these limits to the SMU through the same mailbox and the same registers as
+turboctl, with no lock the two can share: two messages at once can hang the SMU, and with it
+the GPU (black screen). So turboctl leaves the SMU alone for 10 seconds after each charger or
+battery event, when the BIOS uses it, writes raised limits back only 10 seconds after it
+finds them raised (the BIOS has just used the SMU, for whatever reason), and waits until the
+mailbox has answered its previous message. If the SMU stops answering anyway, turboctl sends it nothing more until the next boot.
 
 The CPU forgets these settings at every boot and on resume, so `turboctl.service` writes
 them again. Factory values are captured before the first write of each boot
-(`/run/turboctl/factory.json`).
+(`/run/turboctl/factory.json`). An AMD laptop that starts on battery reports lower factory
+limits, so turboctl uses those of its last start on mains (`/var/lib/turboctl/factory-mains.json`):
+the profiles stay the same on battery.
 
 Other tools that manage CPU power (TLP, thermald, power-profiles-daemon, throttled,
 auto-cpufreq) may write the same settings; turboctl's service runs after them, but avoid

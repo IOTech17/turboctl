@@ -240,6 +240,146 @@ class AmdProfiles(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(turboctl.valid_profile(profile, RYZEN_H255, AMD_FACTORY))
 
+    def test_start_on_battery_keeps_the_mains_limits(self):
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state)
+        run_file, mains_file = os.path.join(state, "run", "factory.json"), os.path.join(state, "factory-mains.json")
+        battery = {"power": 35.0, "slow": 38.0, "fast": 45.0, "temp": 100.0}
+        mains = {"power": 42.0, "slow": 42.0, "fast": 45.0, "temp": 100.0}
+
+        def start(limits, plugged):
+            if os.path.exists(run_file):
+                os.remove(run_file)  # /run is emptied at each start
+            with mock.patch.multiple(turboctl, STATE_DIR=state, FACTORY_FILE=run_file,
+                                     AMD_MAINS_FACTORY_FILE=mains_file), \
+                    mock.patch.object(turboctl, "amd_limits", lambda cpu, fresh=False: dict(limits)), \
+                    mock.patch.object(turboctl, "on_mains", lambda: plugged):
+                # As "turboctl apply" at boot: the profiles are built before the factory limits are recorded.
+                def cool():
+                    return turboctl.build_profiles(RYZEN_H255, turboctl.factory_limits(RYZEN_H255))["cool"]["power"]
+
+                before = cool()
+                turboctl.record_factory_limits(RYZEN_H255)
+                self.assertEqual(cool(), before)
+                return before
+
+        self.assertEqual(start(battery, False), 24)  # never started on mains yet
+        self.assertEqual(start(mains, True), 27)
+        self.assertEqual(start(battery, False), 27)
+
+
+class Smu(unittest.TestCase):
+    """The SMU mailbox, with fake SMN registers and a fake clock."""
+
+    MESSAGE, RESPONSE, ARGS = turboctl.SMU_MP1
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        config = os.path.join(tmp, "config")
+        open(config, "w").close()
+        self.event_file = os.path.join(tmp, "power-event")
+        self.hung_file = os.path.join(tmp, "smu-hung")
+        patcher = mock.patch.multiple(
+            turboctl, MCHBAR_PCI_CONFIG=config, SMU_LOCK=os.path.join(tmp, "smu.lock"),
+            POWER_EVENT_FILE=self.event_file, SMU_HUNG_FILE=self.hung_file,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.now = 1_000_000.0
+        clock = mock.patch.multiple(
+            turboctl.time, time=lambda: self.now, monotonic=lambda: self.now, sleep=self.sleep,
+        )
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.smu = turboctl.Smu()
+        if self.smu.events:
+            self.smu.events.close()
+        self.smu.events = None
+        self.addCleanup(os.close, self.smu.fd)
+        self.addCleanup(os.close, self.smu.lock)
+        self.regs = {self.RESPONSE: turboctl.SMU_OK}  # idle: the previous message was answered
+        self.answer = turboctl.SMU_OK
+        self.sent_at = []
+        self.smu.read = lambda address: self.regs.get(address, 0)
+        self.smu.write = self.write
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def write(self, address, value):
+        self.regs[address] = value
+        if address == self.MESSAGE:
+            self.sent_at.append(self.now)
+            self.regs[self.RESPONSE] = self.answer
+
+    def power_event(self, seconds_ago):
+        open(self.event_file, "w").close()
+        os.utime(self.event_file, (self.now - seconds_ago, self.now - seconds_ago))
+
+    def test_request(self):
+        self.assertEqual(self.smu.request(turboctl.SMU_MP1, 0x14, 27000)[0], turboctl.SMU_OK)
+        self.assertEqual(self.regs[self.ARGS], 27000)
+        self.assertEqual(self.sent_at, [self.now])
+
+    def test_waits_after_a_power_event(self):
+        """The BIOS uses the same mailbox right after a charger or battery event."""
+        self.power_event(seconds_ago=3)
+        start = self.now
+        self.smu.request(turboctl.SMU_MP1, 0x14, 27000)
+        self.assertGreaterEqual(self.sent_at[0] - start, turboctl.SMU_QUIET_SECONDS - 3)
+
+    def test_busy_mailbox_left_alone(self):
+        self.regs[self.RESPONSE] = 0  # a message, maybe the BIOS's, still unanswered
+        with self.assertRaises(OSError) as raised:
+            self.smu.request(turboctl.SMU_MP1, 0x14, 27000)
+        self.assertEqual(raised.exception.errno, turboctl.errno.EBUSY)
+        self.assertEqual(self.sent_at, [])
+        self.assertNotIn(self.ARGS, self.regs)
+        self.assertFalse(os.path.exists(self.hung_file))
+
+    def test_no_answer_stops_all_requests(self):
+        self.answer = 0
+        with self.assertRaises(OSError) as raised:
+            self.smu.request(turboctl.SMU_MP1, 0x14, 27000)
+        self.assertEqual(raised.exception.errno, turboctl.errno.ETIMEDOUT)
+        self.assertTrue(os.path.exists(self.hung_file))
+        self.regs[self.RESPONSE] = turboctl.SMU_OK
+        with self.assertRaises(OSError):
+            self.smu.request(turboctl.SMU_MP1, 0x14, 27000)
+        self.assertEqual(len(self.sent_at), 1)
+
+    def test_table_reused(self):
+        cached = lambda at: 27.0  # noqa: E731
+        self.smu.cached_table, self.smu.cached_at = cached, self.now - 0.5
+        self.smu.request = mock.Mock(side_effect=AssertionError("SMU used"))
+        self.assertIs(self.smu.table(), cached)  # read less than a second ago
+        self.smu.cached_at = self.now - 5
+        self.power_event(seconds_ago=2)
+        self.assertIs(self.smu.table(), cached)  # older, but the BIOS may be using the SMU
+        with self.assertRaises(AssertionError):
+            self.smu.table(fresh=True)
+
+    def test_power_events(self):
+        class Events:
+            def __init__(self, messages):
+                self.messages = list(messages)
+
+            def recv(self, size):
+                if not self.messages:
+                    raise BlockingIOError
+                return self.messages.pop(0)
+
+        usb = b"add@/devices/usb1\0ACTION=add\0SUBSYSTEM=usb\0"
+        self.smu.events = Events([usb])
+        self.assertEqual(self.smu.last_power_event(), 0.0)
+        self.assertEqual(self.smu.quiet_in(), 0.0)
+        battery = b"change@/devices/BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=BAT0\0"
+        self.smu.events = Events([usb, battery])
+        self.smu.last_power_event()
+        self.assertTrue(os.path.exists(self.event_file))
+        self.assertGreater(self.smu.quiet_in(), 0)
+
 
 # A Core Ultra X7 358H laptop as detect_hybrid() reports it: ratios and TCC locked, OEM PL1 of 65 W.
 ULTRA_358H = {

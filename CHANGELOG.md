@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.1
+
+- AMD: fixes a GPU hang (black screen, failed GPU reset) on a Ryzen 7 H 255 laptop. The
+  BIOS sends its power limits to the SMU through the same mailbox and registers as turboctl,
+  on charger and battery events (every minute or two on this laptop, even with nothing
+  plugged in or out), and turboctl's next message right after one could hang the SMU, and the
+  GPU with it. turboctl now leaves the SMU alone for 10 s after each charger or battery event,
+  writes raised limits back only 10 s after finding them raised, sends a message only once
+  the mailbox has answered the previous one, and sends nothing more until the next boot if
+  the SMU stops answering
+- AMD: `turboctl-watch` checks the limits after each charger or battery event and every 30 s,
+  instead of every 3 s; the window reads the SMU once a second instead of three times
+- AMD: the profiles no longer depend on how the laptop started. Started on battery, a Ryzen 7
+  H 255 reports lower factory limits (38 W instead of 42 W), and `cool` became 24 W instead
+  of 27 W; turboctl now keeps the factory limits of the last start on mains and uses them
+
 ## 1.4.0
 
 - Intel hybrid CPUs, Alder Lake to Panther Lake (tested on a Core Ultra X7 358H): PL1,
